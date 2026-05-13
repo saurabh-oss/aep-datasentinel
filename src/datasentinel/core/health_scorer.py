@@ -3,17 +3,26 @@ Composite health score calculator.
 
 Combines schema drift, identity graph health, and ingestion quality
 into a single 0-100 health score with weighted components.
+
+Weights (Phase 1 defaults — tunable via config in Phase 4):
+    Schema governance : 40%   (most impactful on downstream systems)
+    Identity health   : 35%   (directly affects audience accuracy)
+    Ingestion quality : 25%   (operational reliability)
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import structlog
 
 from datasentinel.core.schema_drift import DriftReport, Severity
+
+if TYPE_CHECKING:
+    from datasentinel.core.identity_analyzer import GraphHealthReport
+    from datasentinel.core.ingestion_monitor import IngestionHealthReport
 
 logger = structlog.get_logger(__name__)
 
@@ -23,7 +32,7 @@ class HealthScore:
     """Composite data health score for a sandbox."""
 
     sandbox: str
-    overall_score: float  # 0-100
+    overall_score: float        # 0-100
     schema_score: float
     identity_score: float
     ingestion_score: float
@@ -45,7 +54,6 @@ class HealthScore:
 
     @property
     def grade(self) -> str:
-        """Letter grade based on score."""
         if self.overall_score >= 90:
             return "A"
         if self.overall_score >= 80:
@@ -58,14 +66,7 @@ class HealthScore:
 
 
 class HealthScorer:
-    """
-    Aggregates signals from all governance pillars into a single score.
-
-    Weights:
-        - Schema governance: 40% (most impactful on downstream systems)
-        - Identity health:   35% (directly affects audience accuracy)
-        - Ingestion quality:  25% (operational reliability)
-    """
+    """Aggregates governance signals from all three pillars into a single score."""
 
     WEIGHTS = {
         "schema": 0.40,
@@ -73,7 +74,12 @@ class HealthScorer:
         "ingestion": 0.25,
     }
 
-    def compute_schema_score(self, drift_report: DriftReport | None) -> tuple[float, dict[str, Any]]:
+    # ── Pillar scorers ─────────────────────────────────────────────────
+
+    def compute_schema_score(
+        self,
+        drift_report: DriftReport | None,
+    ) -> tuple[float, dict[str, Any]]:
         """Score schema health from a drift report (100 = perfect)."""
         if drift_report is None:
             return 100.0, {"status": "no_scan_data"}
@@ -81,19 +87,16 @@ class HealthScorer:
         score = 100.0
         deductions: dict[str, float] = {}
 
-        # Each critical issue deducts 15 points
         if drift_report.critical_count > 0:
             penalty = min(drift_report.critical_count * 15, 60)
             score -= penalty
             deductions["critical_changes"] = penalty
 
-        # Each warning deducts 5 points
         if drift_report.warning_count > 0:
             penalty = min(drift_report.warning_count * 5, 25)
             score -= penalty
             deductions["warning_changes"] = penalty
 
-        # Info changes have minimal impact (1 point each, max 10)
         if drift_report.info_count > 0:
             penalty = min(drift_report.info_count * 1, 10)
             score -= penalty
@@ -107,61 +110,53 @@ class HealthScorer:
 
     def compute_identity_score(
         self,
-        identity_health: float | None = None,
-        anomaly_count: int = 0,
+        identity_report: "GraphHealthReport | None" = None,
     ) -> tuple[float, dict[str, Any]]:
-        """Score identity graph health."""
-        if identity_health is not None:
-            return identity_health, {"anomaly_count": anomaly_count}
-        return 100.0, {"status": "no_scan_data"}
+        """Score identity graph health from a GraphHealthReport."""
+        if identity_report is None:
+            return 100.0, {"status": "no_scan_data"}
+
+        return identity_report.health_score, {
+            "namespaces_checked": identity_report.namespaces_checked,
+            "clusters_sampled": identity_report.total_clusters_sampled,
+            "anomaly_count": len(identity_report.anomalies),
+            "avg_cluster_size": identity_report.avg_cluster_size,
+        }
 
     def compute_ingestion_score(
         self,
-        error_rate: float | None = None,
-        failed_runs: int = 0,
-        total_runs: int = 0,
+        ingestion_report: "IngestionHealthReport | None" = None,
     ) -> tuple[float, dict[str, Any]]:
-        """Score ingestion quality based on error rate and run success rate."""
-        if total_runs == 0:
-            return 100.0, {"status": "no_ingestion_data"}
+        """Score ingestion quality from an IngestionHealthReport."""
+        if ingestion_report is None:
+            return 100.0, {"status": "no_scan_data"}
 
-        score = 100.0
-
-        # Error rate penalty (each 1% error rate = -5 points)
-        if error_rate and error_rate > 0:
-            error_penalty = min(error_rate * 500, 50)  # 10% error rate = -50
-            score -= error_penalty
-
-        # Run failure penalty
-        if failed_runs > 0:
-            failure_rate = failed_runs / total_runs
-            failure_penalty = min(failure_rate * 100, 40)
-            score -= failure_penalty
-
-        return max(0.0, score), {
-            "error_rate": round(error_rate or 0.0, 4),
-            "failed_runs": failed_runs,
-            "total_runs": total_runs,
+        return ingestion_report.health_score, {
+            "dataflows_checked": ingestion_report.dataflows_checked,
+            "aggregate_error_rate": round(ingestion_report.aggregate_error_rate, 4),
+            "failed_runs": ingestion_report.failed_runs,
+            "total_runs": ingestion_report.total_runs,
+            "anomaly_count": len(ingestion_report.anomalies),
         }
+
+    # ── Main entry point ───────────────────────────────────────────────
 
     def compute(
         self,
         sandbox: str,
         drift_report: DriftReport | None = None,
-        identity_health: float | None = None,
-        identity_anomalies: int = 0,
-        ingestion_error_rate: float | None = None,
-        ingestion_failed_runs: int = 0,
-        ingestion_total_runs: int = 0,
+        identity_report: "GraphHealthReport | None" = None,
+        ingestion_report: "IngestionHealthReport | None" = None,
     ) -> HealthScore:
-        """Compute the composite health score."""
+        """
+        Compute the composite health score from the latest scan results.
+
+        Any pillar without scan data defaults to 100 (optimistic assumption
+        for unchecked dimensions — run the relevant scan first for accuracy).
+        """
         schema_score, schema_details = self.compute_schema_score(drift_report)
-        identity_score, identity_details = self.compute_identity_score(
-            identity_health, identity_anomalies
-        )
-        ingestion_score, ingestion_details = self.compute_ingestion_score(
-            ingestion_error_rate, ingestion_failed_runs, ingestion_total_runs
-        )
+        identity_score, identity_details = self.compute_identity_score(identity_report)
+        ingestion_score, ingestion_details = self.compute_ingestion_score(ingestion_report)
 
         overall = (
             schema_score * self.WEIGHTS["schema"]
@@ -188,6 +183,9 @@ class HealthScorer:
             "health_scorer.computed",
             sandbox=sandbox,
             overall=round(overall, 1),
+            schema=round(schema_score, 1),
+            identity=round(identity_score, 1),
+            ingestion=round(ingestion_score, 1),
             grade=health.grade,
         )
 
