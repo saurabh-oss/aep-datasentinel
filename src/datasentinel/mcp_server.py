@@ -22,9 +22,11 @@ from mcp.types import (
     Tool,
 )
 
+from datasentinel.config import settings
 from datasentinel.core.health_scorer import HealthScore, health_scorer
-from datasentinel.core.identity_analyzer import identity_analyzer
+from datasentinel.core.identity_analyzer import GraphHealthReport, identity_analyzer
 from datasentinel.core.ingestion_monitor import IngestionHealthReport, ingestion_monitor
+from datasentinel.core.scanner import governance_scanner
 from datasentinel.core.schema_drift import DriftReport, drift_detector
 
 logger = structlog.get_logger(__name__)
@@ -36,6 +38,7 @@ app = Server("datasentinel")
 # Production: queries served from DatabaseRepository instead
 _last_reports: dict[str, DriftReport] = {}
 _last_health: dict[str, HealthScore] = {}
+_last_identity: dict[str, GraphHealthReport] = {}
 _last_ingestion: dict[str, IngestionHealthReport] = {}
 
 
@@ -267,6 +270,7 @@ async def _handle_analyze_identity_graph(args: dict) -> list[TextContent]:
     sample_xids = args.get("sample_xids")
 
     report = await identity_analyzer.analyze(sandbox, sample_xids)
+    _last_identity[sandbox] = report
 
     return [TextContent(type="text", text=json.dumps(report.to_dict(), indent=2))]
 
@@ -274,7 +278,7 @@ async def _handle_analyze_identity_graph(args: dict) -> list[TextContent]:
 async def _handle_get_health_score(args: dict) -> list[TextContent]:
     sandbox = args["sandbox_name"]
 
-    # Use last drift report if available, otherwise run a fresh scan
+    # Use cached reports; run a fresh schema scan if none available
     drift_report = _last_reports.get(sandbox)
     if drift_report is None:
         drift_report = await drift_detector.run_scan(sandbox)
@@ -283,6 +287,8 @@ async def _handle_get_health_score(args: dict) -> list[TextContent]:
     score = health_scorer.compute(
         sandbox=sandbox,
         drift_report=drift_report,
+        identity_report=_last_identity.get(sandbox),
+        ingestion_report=_last_ingestion.get(sandbox),
     )
     _last_health[sandbox] = score
 
@@ -401,8 +407,13 @@ async def read_resource(uri: str) -> str:
 async def run_stdio() -> None:
     """Run the MCP server over stdio transport."""
     logger.info("mcp_server.starting", transport="stdio")
-    async with stdio_server() as (read_stream, write_stream):
-        await app.run(read_stream, write_stream, app.create_initialization_options())
+    sandboxes = [settings.aep.sandbox_name]
+    await governance_scanner.start(sandboxes)
+    try:
+        async with stdio_server() as (read_stream, write_stream):
+            await app.run(read_stream, write_stream, app.create_initialization_options())
+    finally:
+        await governance_scanner.stop()
 
 
 def main() -> None:

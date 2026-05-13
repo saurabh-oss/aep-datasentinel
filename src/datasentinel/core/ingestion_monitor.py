@@ -2,10 +2,8 @@
 Ingestion quality monitor.
 
 Analyzes dataflow run history and flags error rate anomalies, run failures,
-and volume drops using rolling z-score detection.
-
-Phase 2 upgrade path: replace _check_volume_anomaly with the Isolation Forest
-model in models/anomaly_detector.py once enough historical data is collected.
+and volume anomalies. Uses Isolation Forest (Phase 2) when enough historical
+data is available, with rolling z-score as the cold-start fallback.
 """
 
 from __future__ import annotations
@@ -18,6 +16,7 @@ from typing import Any
 import structlog
 
 from datasentinel.aep.observability import ObservabilityClient, observability_client
+from datasentinel.models.anomaly_detector import VolumeAnomalyDetector
 
 logger = structlog.get_logger(__name__)
 
@@ -94,8 +93,9 @@ class IngestionMonitor:
 
     def __init__(self, client: ObservabilityClient | None = None) -> None:
         self.client = client or observability_client
-        # Stores per-flow volume history for rolling z-score
         self._volume_history: dict[str, list[int]] = {}
+        # One Isolation Forest detector per flow; trained after 20 observations
+        self._detectors: dict[str, VolumeAnomalyDetector] = {}
 
     async def analyze(
         self,
@@ -245,14 +245,35 @@ class IngestionMonitor:
         current_volume: int,
     ) -> IngestionAnomaly | None:
         """
-        Flag unusual volume drops via rolling z-score.
-
-        Requires ≥5 historical observations. Phase 2: replace with Isolation Forest.
+        Flag unusual volume anomalies using Isolation Forest when trained,
+        falling back to rolling z-score during cold start (< 20 observations).
         """
         history = self._volume_history.setdefault(flow_id, [])
+        detector = self._detectors.setdefault(flow_id, VolumeAnomalyDetector())
+
+        # Retrain whenever history grows past a new 20-sample boundary
+        if len(history) > 0 and len(history) % 20 == 0:
+            detector.train([float(v) for v in history])
 
         result: IngestionAnomaly | None = None
-        if len(history) >= 5:
+
+        if detector.is_ready:
+            # Isolation Forest path
+            if detector.predict(float(current_volume)):
+                mean = statistics.mean(history) if history else 0.0
+                result = IngestionAnomaly(
+                    anomaly_type="volume_drop",
+                    severity="warning",
+                    flow_id=flow_id,
+                    description=(
+                        f"Ingestion volume {current_volume:,} flagged as anomalous "
+                        f"by Isolation Forest (rolling mean: {mean:,.0f})"
+                    ),
+                    metric_value=float(current_volume),
+                    threshold=mean,
+                )
+        elif len(history) >= 5:
+            # Z-score cold-start fallback
             mean = statistics.mean(history)
             stdev = statistics.stdev(history) if len(history) > 1 else 0.0
             threshold = mean - _VOLUME_DROP_SIGMA * stdev

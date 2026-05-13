@@ -19,9 +19,12 @@ from prometheus_client import Counter, Gauge, generate_latest
 from starlette.responses import Response
 
 from datasentinel.api.middleware import RequestLoggingMiddleware
+from datasentinel.config import settings
+from datasentinel.core.alerting import alert_router
 from datasentinel.core.health_scorer import health_scorer
 from datasentinel.core.identity_analyzer import identity_analyzer
 from datasentinel.core.ingestion_monitor import ingestion_monitor
+from datasentinel.core.scanner import governance_scanner
 from datasentinel.core.schema_drift import drift_detector
 from datasentinel.storage import cache, db, event_bus
 from datasentinel.storage.event_bus import TOPIC_HEALTH_SCORE, TOPIC_SCHEMA_DRIFT
@@ -34,7 +37,7 @@ HEALTH_SCORE_GAUGE = Gauge("datasentinel_health_score", "Current health score (0
 ISSUES_OPEN = Gauge("datasentinel_issues_open", "Open governance issues", ["sandbox", "severity"])
 
 # ── In-memory state (survives between requests; DB is the persistent store) ──
-_state: dict[str, Any] = {"reports": {}, "health": {}, "ingestion": {}}
+_state: dict[str, Any] = {"reports": {}, "health": {}, "identity": {}, "ingestion": {}}
 
 
 @asynccontextmanager
@@ -42,17 +45,19 @@ async def lifespan(application: FastAPI):
     """Application startup / shutdown lifecycle."""
     logger.info("api.starting")
 
-    # Load governance rules
-    drift_detector.load_rules()
-
     # Attempt storage connections — failures are non-fatal
     await db.check_connection()
     await cache.check_connection()
     await event_bus.check_connection()
 
+    # Start background scan scheduler for the default sandbox
+    sandboxes = [settings.aep.sandbox_name]
+    await governance_scanner.start(sandboxes)
+
     yield
 
     # Cleanup
+    await governance_scanner.stop()
     await db.close()
     await cache.close()
     await event_bus.close()
@@ -114,6 +119,19 @@ async def run_schema_scan(sandbox: str) -> dict[str, Any]:
                 "warning": report.warning_count,
             })
 
+        # Recompute health and fire alerts after schema scan
+        health = health_scorer.compute(
+            sandbox=sandbox,
+            drift_report=report,
+            identity_report=_state["identity"].get(sandbox),
+            ingestion_report=_state["ingestion"].get(sandbox),
+        )
+        _state["health"][sandbox] = health
+        HEALTH_SCORE_GAUGE.labels(sandbox=sandbox).set(health.overall_score)
+        await db.save_health_score(health)
+        await cache.set_health_score(sandbox, health.to_dict())
+        await alert_router.route_schema_drift(sandbox, report, health)
+
         return report.to_dict()
     except Exception as e:
         logger.error("api.schema_scan_failed", sandbox=sandbox, error=str(e))
@@ -144,7 +162,21 @@ async def run_identity_scan(sandbox: str) -> dict[str, Any]:
     """Trigger an identity graph health scan for the given sandbox."""
     try:
         report = await identity_analyzer.analyze(sandbox)
+        _state["identity"][sandbox] = report
         SCANS_TOTAL.labels(sandbox=sandbox, type="identity").inc()
+
+        health = health_scorer.compute(
+            sandbox=sandbox,
+            drift_report=_state["reports"].get(sandbox),
+            identity_report=report,
+            ingestion_report=_state["ingestion"].get(sandbox),
+        )
+        _state["health"][sandbox] = health
+        HEALTH_SCORE_GAUGE.labels(sandbox=sandbox).set(health.overall_score)
+        await db.save_health_score(health)
+        await cache.set_health_score(sandbox, health.to_dict())
+        await alert_router.route_identity(sandbox, report, health)
+
         return report.to_dict()
     except Exception as e:
         logger.error("api.identity_scan_failed", sandbox=sandbox, error=str(e))
@@ -168,6 +200,19 @@ async def run_ingestion_scan(
         report = await ingestion_monitor.analyze(sandbox, flow_ids)
         _state["ingestion"][sandbox] = report
         SCANS_TOTAL.labels(sandbox=sandbox, type="ingestion").inc()
+
+        health = health_scorer.compute(
+            sandbox=sandbox,
+            drift_report=_state["reports"].get(sandbox),
+            identity_report=_state["identity"].get(sandbox),
+            ingestion_report=report,
+        )
+        _state["health"][sandbox] = health
+        HEALTH_SCORE_GAUGE.labels(sandbox=sandbox).set(health.overall_score)
+        await db.save_health_score(health)
+        await cache.set_health_score(sandbox, health.to_dict())
+        await alert_router.route_ingestion(sandbox, report, health)
+
         return report.to_dict()
     except Exception as e:
         logger.error("api.ingestion_scan_failed", sandbox=sandbox, error=str(e))
@@ -185,7 +230,12 @@ async def get_health_score(sandbox: str) -> dict[str, Any]:
     first to get a score reflecting current state.
     """
     drift_report = _state["reports"].get(sandbox)
-    score = health_scorer.compute(sandbox=sandbox, drift_report=drift_report)
+    score = health_scorer.compute(
+        sandbox=sandbox,
+        drift_report=drift_report,
+        identity_report=_state["identity"].get(sandbox),
+        ingestion_report=_state["ingestion"].get(sandbox),
+    )
     _state["health"][sandbox] = score
 
     HEALTH_SCORE_GAUGE.labels(sandbox=sandbox).set(score.overall_score)
