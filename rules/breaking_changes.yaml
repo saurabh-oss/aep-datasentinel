@@ -1,0 +1,107 @@
+# DataSentinel Governance Rules
+# ──────────────────────────────────────────────────────────────────────
+# These rules define how schema changes are classified.
+# Severity: critical | warning | info
+# 
+# You can add custom rules by appending to this file.
+# Changes are picked up on the next scan cycle (no restart required).
+# ──────────────────────────────────────────────────────────────────────
+
+rules:
+  # ── Critical: Breaking changes that will cause downstream failures ──
+  
+  - name: required_field_removed
+    change_type: field_removed
+    severity: critical
+    description: >
+      A field was removed from the schema. If any dataset or dataflow 
+      references this field, ingestion will fail or data will be lost.
+
+  - name: field_type_changed
+    change_type: field_type_changed
+    severity: critical
+    description: >
+      A field's data type was changed (e.g., string → integer). This 
+      will cause validation failures for all existing data and dataflows.
+
+  - name: identity_descriptor_removed
+    change_type: identity_descriptor_removed
+    severity: critical
+    description: >
+      An identity descriptor was removed from a field. This disrupts 
+      identity resolution and may orphan profiles in the identity graph.
+
+  - name: profile_toggle_changed
+    change_type: profile_toggle_changed
+    severity: critical
+    description: >
+      The schema's profile-enabled (union) status changed. Enabling 
+      adds data to the unified profile; disabling removes it from 
+      real-time access (data remains in the data lake).
+
+  # ── Warning: Risky changes that need review ────────────────────────
+
+  - name: identity_descriptor_added
+    change_type: identity_descriptor_added
+    severity: warning
+    description: >
+      A new identity descriptor was added. This expands the identity 
+      graph and may cause unintended profile merges if the field 
+      contains non-unique values (e.g., shared email addresses).
+
+  - name: field_group_removed
+    change_type: field_group_removed
+    severity: warning
+    description: >
+      A field group was removed from the schema. All fields provided 
+      by this group are no longer available for segmentation or 
+      personalization.
+
+  - name: nesting_depth_exceeded
+    change_type: nesting_depth_exceeded
+    severity: warning
+    description: >
+      Field nesting exceeds 4 levels. Deep nesting degrades query 
+      performance in Profile Service and makes schemas harder to 
+      maintain. AEP recommends a maximum depth of 4.
+
+  - name: duplicate_field_group
+    change_type: duplicate_field_group
+    severity: warning
+    description: >
+      A field group with a similar name to an existing one was found. 
+      This may indicate schema sprawl where teams create overlapping 
+      field groups instead of reusing shared ones.
+
+  # ── Info: Non-breaking changes for awareness ───────────────────────
+
+  - name: field_added
+    change_type: field_added
+    severity: info
+    description: >
+      A new field was added to the schema. Non-breaking, but should 
+      be verified for correct data type and identity configuration.
+
+  - name: field_group_added
+    change_type: field_group_added
+    severity: info
+    description: >
+      A new field group was added to the schema. Verify it follows 
+      naming conventions and doesn't duplicate existing groups.
+
+  - name: description_changed
+    change_type: description_changed
+    severity: info
+    description: >
+      A schema or field description was updated. Documentation-only 
+      change with no data impact.
+
+# ── Thresholds ─────────────────────────────────────────────────────────
+
+thresholds:
+  max_nesting_depth: 4
+  max_cluster_size: 100
+  max_namespace_fan_out: 50
+  merge_velocity_sigma: 3.0
+  ingestion_error_rate_warning: 0.01   # 1%
+  ingestion_error_rate_critical: 0.05  # 5%

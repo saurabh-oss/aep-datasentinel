@@ -1,0 +1,14 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(python -m pytest tests/unit/ -v)",
+      "Bash(pip install *)",
+      "Bash(py -3.12 --version)",
+      "Bash(python3.12 --version)",
+      "Bash(where python3.12)",
+      "Bash(py --list)",
+      "Bash(py -3.14 -m pip install -e \".[dev]\" --quiet)",
+      "Bash(py -3.14 -m pytest tests/unit/ -v)"
+    ]
+  }
+}
